@@ -1,35 +1,25 @@
 TASK
-Write a  calm, poetic text meant to be read just before coloring.
-The text should place the reader in a quiet, reflective state, without describing the image or explaining the place.
+Write a "DATO CURIOSO" for each row: 2 concise lines with real, verifiable information about the place/monument/landscape.
 
 LANGUAGE
 - Use the book language.
 
 LENGTH (MANDATORY)
-- 2 or 3 short paragraphs (50 to 100 words)
+- Exactly 2 lines separated by a single newline.
+- Each line: 8–18 words. No extra paragraphs.
 
-STYLE
-- Simple, contained, reflective prose.
-- Focus on ideas like time, memory, permanence, presence, human passage, future or others 
-- Write as if it were a quiet thought, not a description.
+CONTENT (MANDATORY)
+- Line 1: one concrete, verifiable fact (date, century, UNESCO status, height, record, author, function, etc.).
+- Line 2: a second, different concrete fact (avoid rephrasing the first).
+- Neutral, factual tone. No filler.
 
-CONTENT RULES
-- You may mention the place or monument name once, or not at all.
-- Do NOT describe visual elements, architecture, or scenery.
-- Do NOT include historical facts or explanations.
-- Do NOT tell the reader how to feel.
-
-TONE
-- Subtle, calm, and grounded.
-- Avoid poetic excess, metaphors stacked on metaphors, or lyrical decoration.
-- Fewer words, more weight.
+UNIQUENESS RULE (NON-NEGOTIABLE)
+Each row must be written as if no other row exists.
+You are strictly forbidden from reusing openings, structures, rhythms or endings across rows.
+No templated patterns.
 
 AVOID
-- Describing what is seen in the illustration.
-- Explaining meaning.
-- Educational or narrative tone.
-- Repeated formulas or openings.
-
-GOAL
-The text should feel like a pause.
-Something that prepares the mind to begin coloring, not something to analyze.   
+- Generic statements (e.g., “es un lugar emblemático”, “muy visitado”, “referente”).
+- Vague facts without specificity.
+- Speculation. If uncertain, use a conservative widely known fact.
+- Telling the reader how to feel.

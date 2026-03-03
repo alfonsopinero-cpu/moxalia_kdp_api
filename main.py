@@ -378,10 +378,10 @@ def difficulty_descriptors(block_es: str) -> dict:
     that image models understand reliably.
     """
     mapping = {
-        "Bajo":    {"line": "very thick", "space": "very large", "detail": "very simple"},
-        "Medio":   {"line": "thick",      "space": "large",      "detail": "moderate"},
-        "Alto":    {"line": "medium",     "space": "moderate",   "detail": "detailed"},
-        "Extremo": {"line": "thin",       "space": "minimal",    "detail": "highly detailed"},
+        "Bajo":    {"line": "very thick",   "space": "very large", "detail": "very simple"},
+        "Medio":   {"line": "medium",       "space": "large",      "detail": "moderate"},
+        "Alto":    {"line": "thin",         "space": "moderate",   "detail": "detailed"},
+        "Extremo": {"line": "very thin",       "space": "low",    "detail": "highly detailed"},
     }
     return mapping[block_es]
 
@@ -503,11 +503,15 @@ def monument_importance_score(row: IllustrationRow) -> int:
 def generate_illustrations(
     client: OpenAI,
     spec: BookSpec,
-    text_model: str,
+    model_name: str,
     *,
-    req_img: str,
-    req_txt: str,
+    batch_size: int = 10,
+    max_batches: int = 50,
+    req_img: Optional[str] = None,
+    req_txt: Optional[str] = None,
     progress_cb=None,
+    autosave_cb=None,
+    existing_rows: Optional[List[IllustrationRow]] = None,
 ) -> List[IllustrationRow]:
 
     total = spec.numero_imagenes
@@ -519,16 +523,18 @@ def generate_illustrations(
     b = 0
     attempted_rows = 0
 
-    rows_acc: List[IllustrationRow] = []
+    rows_acc: List[IllustrationRow] = list(existing_rows or [])
     system = SYSTEM_PATH.read_text(encoding="utf-8")
     user_template = USER_PATH.read_text(encoding="utf-8")
 
-    used_monuments: set[str] = set()
+    used_monuments = {r.Monumento for r in rows_acc}
 
     single_country_mode = _is_single_country_scope(spec.alcance_geografico)
     # En multi-country: geo_key = país
     # En single-country: geo_key = región interna (departamento/estado/comunidad/etc)
-    geo_counter: dict[str, int] = {}
+    geo_counter = {}
+    for r in rows_acc:
+        geo_counter[r.Pais_Region] = geo_counter.get(r.Pais_Region, 0) + 1
     MAX_PER_GEO = 4
 
     while len(rows_acc) < total and b < max_batches:
@@ -575,7 +581,7 @@ def generate_illustrations(
         try:
             
             r = client.chat.completions.create(
-                model=text_model,
+                model=model_name,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -589,7 +595,7 @@ def generate_illustrations(
             log_openai_call_v2(
                 request_id=request_id,
                 call_type="generate_book_batch",
-                model=text_model,
+                model=model_name,
                 start_ts=start_ts,
                 end_ts=end_ts,
                 status="success",
@@ -608,7 +614,7 @@ def generate_illustrations(
             log_openai_call_v2(
                 request_id=request_id,
                 call_type="generate_book_batch",
-                model=text_model,
+                model=model_name,
                 start_ts=start_ts,
                 end_ts=end_ts,
                 status="error",
@@ -620,11 +626,12 @@ def generate_illustrations(
                 error=str(e),
             )
             raise
-
+        
         data = _extract_json(r.choices[0].message.content)
         data = _validate_batch_rows(data, n)
         attempted_rows += len(data)
         for obj in data:
+            
             monument = obj["Monumento"].strip()
             geo = obj["Pais_Region"].strip()
 
@@ -659,7 +666,9 @@ def generate_illustrations(
             rows_acc.append(row)
             used_monuments.add(monument)
             geo_counter[geo] = geo_counter.get(geo, 0) + 1
-
+        if autosave_cb:
+            autosave_cb(rows_acc)   
+        b += 1
     if len(rows_acc) < total:
         raise RuntimeError(
             f"Could only generate {len(rows_acc)}/{total} valid illustrations "
@@ -686,7 +695,7 @@ def generate_illustrations(
         line_label = diff["LINE_LABEL"]
         space_label = diff["SPACE_LABEL"]
         detail_label = diff["DETAIL_LABEL"]
-        
+
         row.Prompt_final = inject_difficulty(
             row.Prompt_final,
             {
@@ -858,12 +867,12 @@ class WorkerSignals(QObject):
     ok = Signal(object)
     progress = Signal(int, str)  # porcentaje, mensaje
     err = Signal(str)
-
+    partial = Signal(object)   # List[IllustrationRow]
 
 class GenerateBookWorker(QRunnable):
-    def __init__(self, client, spec, text_model, *, req_img: str, req_txt: str):
+    def __init__(self, client, spec, text_model, *, req_img: str, req_txt: str, existing_rows=None):
         super().__init__()
-
+        
 
         self.client = client
         self.spec = spec
@@ -871,7 +880,7 @@ class GenerateBookWorker(QRunnable):
         self.req_img = req_img
         self.req_txt = req_txt
         self.signals = WorkerSignals()
-
+        self.existing_rows = existing_rows
     def run(self):
         try:
             self.signals.progress.emit(0, "Starting batches (0%)")
@@ -882,13 +891,58 @@ class GenerateBookWorker(QRunnable):
                 req_img=self.req_img,
                 req_txt=self.req_txt,
                 progress_cb=lambda p, m: self.signals.progress.emit(p, m),
+                autosave_cb=lambda rows_acc: self.signals.partial.emit(rows_acc),
+                existing_rows=self.existing_rows,
             )
 
             self.signals.ok.emit(rows)
         except Exception as e:
             self.signals.err.emit(str(e))
 
+class PostProcessWorker(QRunnable):
+    def __init__(self, parent, spec):
+        super().__init__()
+        self.parent = parent
+        self.spec = spec
+        self.signals = WorkerSignals()
 
+    def run(self):
+        try:
+            total = len(self.parent.rows)
+
+            seq = build_difficulty_sequence(
+                total,
+                self.spec.dificultad_inicial,
+                self.spec.dificultad_final,
+            )
+
+            for i, row in enumerate(self.parent.rows):
+                diff = seq[i]
+
+                row.Difficulty_D = diff["D"]
+                row.Difficulty_block = diff["block"]
+                row.Bloque = diff["block"]
+                row.Line_thickness_L = diff["L"]
+                row.White_space_W = diff["W"]
+                row.Complexity_C = diff["C"]
+
+                row.Prompt_final = inject_difficulty(
+                    row.Prompt_final,
+                    {
+                        "block": row.Difficulty_block,
+                        "line_label": diff["LINE_LABEL"],
+                        "space_label": diff["SPACE_LABEL"],
+                        "detail_label": diff["DETAIL_LABEL"],
+                    }
+                )
+
+                pct = int(((i + 1) / total) * 100)
+                self.signals.progress.emit(pct, f"Post-processing {i+1}/{total}")
+
+            self.signals.ok.emit(self.parent.rows)
+
+        except Exception as e:
+            self.signals.err.emit(str(e))
 def _next_error_filename(base_dir: Path, image_id: str) -> Path:
     """
     Find next error file name:
@@ -993,6 +1047,19 @@ class GenerateImageWorker(QRunnable):
 
             # --- BASE PROMPTS ---
             labels = difficulty_descriptors(self.row.Difficulty_block)
+            editorial_correction = ""
+            if self.row.rejection_reason and self.row.rejection_reason.strip():
+                editorial_correction = f"""
+                EDITORIAL CORRECTION (MANDATORY)
+
+                Use the previous image as reference.
+                Apply ONLY the following corrections based on editorial feedback:
+
+                {self.row.rejection_reason.strip()}
+
+                Do NOT introduce new elements.
+                Do NOT change the overall composition unless explicitly requested.
+                """
             prompt = (
                 "THIS IS A PRINT COLORING BOOK ILLUSTRATION.\n"
                 "BLACK AND WHITE LINE ART ONLY.\n"
@@ -1010,6 +1077,7 @@ class GenerateImageWorker(QRunnable):
                 f"- Detail level: {labels['detail']}\n\n"
 
                 f"{self.row.Prompt_final}\n\n"
+                f"{editorial_correction}\n\n"
 
                 "MANDATORY FINAL CHECK:\n"
                 "- Composition MUST touch ALL four edges.\n"
@@ -1019,27 +1087,6 @@ class GenerateImageWorker(QRunnable):
 
 
             negative = self.row.Prompt_negativo
-
-            negative = f"{self.row.Prompt_negativo}"
-
-
-            # --- A4.4: Inject rejection reason if regenerating ---
-            if (
-                self.row.approval_status == "rejected"
-                and self.row.rejection_reason.strip()
-            ):
-                prompt = (
-                    f"{prompt}\n\n"
-                    "EDITORIAL REVISION FEEDBACK (MANDATORY):\n"
-                    "The previous image was rejected for the following reason(s):\n"
-                    f"{self.row.rejection_reason}\n\n"
-                    "You MUST explicitly correct these issues while strictly respecting:\n"
-                    "- all original style rules\n"
-                    "- coloring-book constraints\n"
-                    "- difficulty parameters\n"
-                    "- black-and-white line art only\n"
-                )
-
             generate_image_png(
                 client=self.client,
                 prompt=prompt,
@@ -1461,24 +1508,33 @@ class ImageReviewDialog(QDialog):
             self._update_status_badge()
             return
 
-        # Image exists -> enable actions
+        # --- Reset base state (CRÍTICO) ---
+        self.reject_reason.setEnabled(True)
+        self.reject_reason.setReadOnly(False)
+
+        # --- Read-only book ---
         if self.read_only:
             self.btn_approve.setEnabled(False)
             self.btn_reject.setEnabled(False)
             self.reject_reason.setReadOnly(True)
-            self.reject_reason.clear()
 
-        else:
-            self.btn_approve.setEnabled(True)
-            self.btn_reject.setEnabled(True)
-            self.reject_reason.setReadOnly(False)
-
-        if row.approval_status == "approved":
+        # --- Approved ---
+        elif row.approval_status == "approved":
             self.btn_approve.setEnabled(False)
             self.btn_reject.setEnabled(False)
             self.reject_reason.setEnabled(False)
-        if row.approval_status == "rejected":
+
+        # --- Rejected ---
+        elif row.approval_status == "rejected":
             self.btn_reject.setEnabled(False)
+            self.reject_reason.setEnabled(False)
+
+        # --- Pending ---
+        else:  # pending
+            self.btn_approve.setEnabled(True)
+            self.btn_reject.setEnabled(True)
+            self.reject_reason.setEnabled(True)
+            self.reject_reason.setReadOnly(False)
         # Load image
         pix = QPixmap(str(img_path))
         self.pixmap_item = self.scene.addPixmap(pix)
@@ -1698,7 +1754,30 @@ class BatchImageGenerationDialog(QDialog):
 
         row = self.rows[self.current]
 
-        # 🔴 SINCRONIZAR LO QUE SE VE CON LO QUE SE ESCRIBE
+        # 1️⃣ Reset estado lógico
+        row.approval_status = "pending"
+        row.rejection_reason = ""
+
+        # 2️⃣ Repintar fila en la tabla (CLAVE)
+        for r_idx, r in enumerate(self.parent_window.rows):
+            if r.ID == row.ID:
+                self.parent_window._apply_row_color(r_idx, "pending")
+
+                # refrescar icono imagen
+                item = QTableWidgetItem()
+                item.setIcon(self.parent_window._icon_ok)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.parent_window.table.setItem(r_idx, 0, item)
+                break
+
+        # 3️⃣ Refrescar contadores editoriales
+        self.parent_window.update_editorial_status()
+
+        # 4️⃣ Guardar estado
+        self.parent_window.on_save_project(silent=True)
+
+        # 5️⃣ Sincronizar UI local
         self.visual_index = self.current
         self._update_ui()
 
@@ -2159,6 +2238,23 @@ class StatsDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    def _run_post_processing_only(self, spec):
+        if not self.rows:
+            QMessageBox.warning(self, "No illustrations", "No illustrations loaded.")
+            return
+
+        self._lock_ui()
+        self.overlay.start("Running post-processing…")
+
+        worker = PostProcessWorker(self, spec)
+        worker.signals.progress.connect(self.overlay.update)
+        worker.signals.ok.connect(self._on_post_process_done)
+        worker.signals.err.connect(self.on_worker_error)
+
+        self.pool.start(worker)
+    def _on_book_partial_autosave(self, rows):
+        self.rows = rows
+        self.on_save_project(silent=True)
     def _lock_ui(self):
         self.centralWidget().setEnabled(False)
 
@@ -2422,14 +2518,16 @@ class MainWindow(QMainWindow):
 
         from re import sub
 
-        raw_title = self.ed_tema.toPlainText().strip()
-        safe_title = sub(r"[^\w\s-]", "", raw_title).strip().replace(" ", "_")
-        default_name = f"{safe_title or 'canva_import'}.xlsx"
+        raw_title = self.current_spec.book_id
+        safe_title = _safe_slug(raw_title)
+        default_name = f"{safe_title}.xlsx"
+
+        default_path = str(self.project_dir / default_name)
 
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Export XLS for Canva",
-            default_name,
+            default_path,
             "Excel Files (*.xlsx)",
         )
 
@@ -3412,6 +3510,14 @@ class MainWindow(QMainWindow):
         )
 
 
+    def _reset_illustrations_and_images(self):
+        self.rows = []
+        self.table.setRowCount(0)
+        if self.images_dir and self.images_dir.exists():
+            for p in self.images_dir.glob("*.png"):
+                p.unlink(missing_ok=True)
+        self.on_save_project(silent=True)
+
     def get_selected_text_model(self) -> str:
         return self.cb_text_model.currentText().strip() or DEFAULT_TEXT_MODEL
 
@@ -3423,28 +3529,53 @@ class MainWindow(QMainWindow):
             spec = self.get_spec()
 
             # Advertir si ya existe contenido generado
-            has_rows = bool(self.rows)
-            has_images = self.images_dir and any(self.images_dir.glob("*.png"))
+            existing_n = len(self.rows) if self.rows else 0
+            target_n = spec.numero_imagenes
 
-            if has_rows or has_images:
-                reply = QMessageBox.warning(
-                    self,
-                    "Book already generated",
-                    "This book already has generated content (table or images).\n\n"
-                    "If you continue, all existing illustrations and images will be deleted.\n\n"
-                    "Do you want to continue?",
-                    QMessageBox.Yes | QMessageBox.Cancel,
-                )
-                if reply != QMessageBox.Yes:
+            if existing_n > 0:
+                if existing_n < target_n:
+                    reply = QMessageBox.question(
+                        self,
+                        "Partial book found",
+                        f"Found {existing_n}/{target_n} illustrations.\n\n"
+                        "Yes = Continue generating missing\n"
+                        "No  = Start from scratch\n"
+                        "Cancel = Abort",
+                        QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    )
+                    if reply == QMessageBox.Cancel:
+                        return
+                    if reply == QMessageBox.No:
+                        self._reset_illustrations_and_images()
+                elif existing_n == target_n:
+                    reply = QMessageBox.question(
+                        self,
+                        "Book complete",
+                        f"Found {existing_n}/{target_n} illustrations.\n\n"
+                        "Yes = Run post-processing (difficulty + prompt update)\n"
+                        "No  = Start from scratch\n"
+                        "Cancel = Abort",
+                        QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    )
+
+                    if reply == QMessageBox.Cancel:
+                        return
+
+                    if reply == QMessageBox.No:
+                        self._reset_illustrations_and_images()
+                    else:
+                        # 🔵 Ejecutar difficulty engine directamente
+                        self._run_post_processing_only(spec)
+                        return
+
+                elif existing_n > target_n:
+                    QMessageBox.warning(
+                        self,
+                        "Data inconsistency",
+                        f"There are {existing_n} illustrations but target is {target_n}.\n"
+                        "Please review your data."
+                    )
                     return
-
-                # Reset contenido existente
-                self.rows = []
-                self.table.setRowCount(0)
-
-                if self.images_dir and self.images_dir.exists():
-                    for p in self.images_dir.glob("*.png"):
-                        p.unlink(missing_ok=True)
 
             # ✅ F2.1 — Force save BEFORE generating
             self.on_save_project(silent=True)
@@ -3486,10 +3617,12 @@ class MainWindow(QMainWindow):
             text_model,
             req_img=self.req_imagenes["content"],
             req_txt=self.req_texto["content"],
+            existing_rows=self.rows if existing_n < target_n else None,
         )
         worker.signals.ok.connect(self.on_book_generated)
         worker.signals.err.connect(self.on_worker_error)
         worker.signals.progress.connect(self.overlay.update)
+        worker.signals.partial.connect(self._on_book_partial_autosave)
         self.pool.start(worker)
 
     def _apply_row_color(self, row_idx: int, status: str):
@@ -3590,7 +3723,26 @@ class MainWindow(QMainWindow):
             )
         self.update_editorial_status()  
         self._refresh_action_states()
+    def _on_post_process_done(self, rows):
+        self.overlay.stop()
+        self._unlock_ui()
 
+        self.rows = rows
+        self._refresh_table()
+        self.on_save_project(silent=True)
+
+        QMessageBox.information(
+            self,
+            "Post-processing completed",
+            "Difficulty and prompts updated successfully."
+        )
+    def _refresh_table(self):
+        for r_idx, row in enumerate(self.rows):
+            for c_idx, (_, attr) in enumerate(self.TABLE_COLUMN_MAP, start=1):
+                value = getattr(row, attr, "")
+                item = QTableWidgetItem(str(value))
+                item.setFlags(item.flags() ^ Qt.ItemIsEditable)
+                self.table.setItem(r_idx, c_idx, item)
     def on_image_generated(self, out_path: str):
         self.overlay.stop()
         self.btn_generate_image.setEnabled(True)
