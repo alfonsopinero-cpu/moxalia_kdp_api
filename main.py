@@ -43,7 +43,12 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QIcon, QPixmap, QColor, QBrush, QCursor, QDesktopServices, QAction, QPainter, QWheelEvent, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtCore import QUrl
 from datetime import datetime
-
+from pbn import (
+    ensure_pbn_settings_file,
+    load_pbn_settings,
+    generate_pbn_overlay,
+    choose_pbn_phase,
+)
 # =========================
 # CONFIG
 # =========================
@@ -136,6 +141,7 @@ class BookSpec(BaseModel):
     dificultad_inicial: str
     dificultad_final: str
     idioma_texto: str
+    nucleo_tipo: Literal["grande", "pequeño"] = "grande"
 
     image_quality: Literal["low", "medium", "high"] = "low"
 
@@ -163,6 +169,10 @@ class IllustrationRow(BaseModel):
     Nombre_fichero_descargado: str
     approval_status: str = "pending"  # pending | approved | rejected
     rejection_reason: str = ""
+    Nombre_fichero_pbn: str = ""
+    pbn_status: str = "pending"  # pending | generated | failed | skipped
+    pbn_phase: str = ""          # phase1 | phase2
+    pbn_metrics_path: str = ""
 
 def _utc_now_iso() -> str:
     from datetime import datetime, timezone
@@ -483,6 +493,10 @@ def _is_single_country_scope(alcance_geografico: str) -> bool:
         return False
     # Si es un scope “continente/global”, NO es single-country
     return s not in MULTI_COUNTRY_SCOPES
+def _view_key(monumento: str, main_foco: str) -> str:
+    monumento_norm = re.sub(r"\s+", " ", (monumento or "").strip().lower())
+    foco_norm = re.sub(r"\s+", " ", (main_foco or "").strip().lower())
+    return f"{monumento_norm}||{foco_norm}"
 
     
 def monument_importance_score(row: IllustrationRow) -> int:
@@ -527,15 +541,19 @@ def generate_illustrations(
     system = SYSTEM_PATH.read_text(encoding="utf-8")
     user_template = USER_PATH.read_text(encoding="utf-8")
 
-    used_monuments = {r.Monumento for r in rows_acc}
+    used_monuments = {re.sub(r"\s+", " ", (r.Monumento or "").strip().lower()) for r in rows_acc}
+    used_views = {_view_key(r.Monumento, r.Main_foco) for r in rows_acc}
 
     single_country_mode = _is_single_country_scope(spec.alcance_geografico)
+    small_town_mode = spec.nucleo_tipo == "pequeño"
+
     # En multi-country: geo_key = país
     # En single-country: geo_key = región interna (departamento/estado/comunidad/etc)
     geo_counter = {}
     for r in rows_acc:
         geo_counter[r.Pais_Region] = geo_counter.get(r.Pais_Region, 0) + 1
-    MAX_PER_GEO = 4
+
+    MAX_PER_GEO = None if small_town_mode else 4
 
     while len(rows_acc) < total and b < max_batches:
         n = min(batch_size, total - len(rows_acc))
@@ -557,10 +575,10 @@ def generate_illustrations(
             req_txt=req_txt,
             batch_size=n,
             blocked_countries=json.dumps(
-                [k for k, cnt in geo_counter.items() if cnt >= MAX_PER_GEO],
+                [] if MAX_PER_GEO is None else [k for k, cnt in geo_counter.items() if cnt >= MAX_PER_GEO],
                 ensure_ascii=False,
             ),
-            used_monuments=json.dumps(list(used_monuments), ensure_ascii=False),
+            used_monuments=json.dumps(sorted(list(used_monuments)), ensure_ascii=False),
             country_counts=json.dumps(geo_counter, ensure_ascii=False),
 
         )
@@ -571,7 +589,20 @@ def generate_illustrations(
                 f"- This is a SINGLE-COUNTRY book: '{country_name}'.\n"
                 "- The field 'Pais_Region' MUST contain an internal region within that country "
                 "(state/department/province/community/area), NOT the country name.\n"
-                "- Do NOT repeat the same region more than allowed.\n"
+            )
+
+            if not small_town_mode:
+                user += "- Do NOT repeat the same region more than allowed.\n"
+
+        if small_town_mode:
+            user += (
+                "\n\nSMALL TOWN MODE (MANDATORY):\n"
+                "- The municipality may have a limited number of iconic monuments.\n"
+                "- Repeating the same monument is allowed ONLY when the viewpoint, framing, or narrative focus is clearly different.\n"
+                "- Use different street-level angles, side views, close-ups, architectural details, entrances, balconies, arcades, panoramic views, and daily-life scenes around the same landmark.\n"
+                "- NEVER leave the requested town or village to find extra monuments.\n"
+                "- All illustrations must belong strictly to the requested municipality.\n"
+                "- Avoid duplicating the same view or the same main focus.\n"
             )
 
 
@@ -633,15 +664,25 @@ def generate_illustrations(
         for obj in data:
             
             monument = obj["Monumento"].strip()
+            main_foco = obj["Main_foco"].strip()
             geo = obj["Pais_Region"].strip()
+
+            monument_norm = re.sub(r"\s+", " ", monument.lower())
+            view_key = _view_key(monument, main_foco)
 
             # Si es single-country y el modelo devuelve el país en vez de una región: descártalo
             if single_country_mode:
                 if _norm_scope(geo) == _norm_scope(spec.alcance_geografico):
                     continue
 
-            if monument in used_monuments or geo_counter.get(geo, 0) >= MAX_PER_GEO:
-                continue  # saltamos pero NO contamos como fila válida
+            geo_blocked = MAX_PER_GEO is not None and geo_counter.get(geo, 0) >= MAX_PER_GEO
+
+            if small_town_mode:
+                if view_key in used_views or geo_blocked:
+                    continue
+            else:
+                if monument_norm in used_monuments or geo_blocked:
+                    continue
 
             row = IllustrationRow(
                 ID=f"{len(rows_acc)+1:03d}",
@@ -664,7 +705,8 @@ def generate_illustrations(
             )
 
             rows_acc.append(row)
-            used_monuments.add(monument)
+            used_monuments.add(monument_norm)
+            used_views.add(view_key)
             geo_counter[geo] = geo_counter.get(geo, 0) + 1
         if autosave_cb:
             autosave_cb(rows_acc)   
@@ -943,6 +985,94 @@ class PostProcessWorker(QRunnable):
 
         except Exception as e:
             self.signals.err.emit(str(e))
+
+class PBNGenerateWorker(QRunnable):
+    def __init__(self, parent, *, project_dir: Path):
+        super().__init__()
+        self.parent = parent
+        self.project_dir = project_dir
+        self.signals = WorkerSignals()
+
+    def run(self):
+        try:
+            settings = load_pbn_settings(self.project_dir)
+            if not settings.get("enabled", True):
+                raise RuntimeError("PBN is disabled in pbn_settings.json (enabled=false).")
+
+            out_subdir = str(settings.get("output_subdir", "pbn"))
+            out_dir = (self.project_dir / "images" / out_subdir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            approved = [r for r in self.parent.rows if getattr(r, "approval_status", "pending") == "approved"]
+            total = len(approved)
+            if total == 0:
+                self.signals.ok.emit({"processed": 0, "skipped": 0, "failed": 0})
+                return
+
+            processed = 0
+            skipped = 0
+            failed = 0
+
+            for i, row in enumerate(approved, start=1):
+                try:
+                    src_name = getattr(row, "Nombre_fichero_descargado", "") or ""
+                    if not src_name:
+                        row.pbn_status = "skipped"
+                        skipped += 1
+                        self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: skipped (no source filename)")
+                        continue
+
+                    src_path = (self.project_dir / "images" / src_name)
+                    if not src_path.exists():
+                        row.pbn_status = "failed"
+                        failed += 1
+                        self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: failed (missing source image)")
+                        continue
+
+                    stem = src_path.stem
+                    out_png = out_dir / f"{stem}__PBN.png"
+
+                    m1_path = out_dir / f"{stem}__PBN.metrics.phase1.json"
+                    self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: phase1…")
+                    m1 = generate_pbn_overlay(
+                        input_png=src_path,
+                        output_png=out_png,
+                        metrics_json=m1_path,
+                        settings=settings,
+                        phase="phase1",
+                    )
+
+                    phase = choose_pbn_phase(m1, settings)
+                    if phase == "phase2":
+                        m2_path = out_dir / f"{stem}__PBN.metrics.phase2.json"
+                        self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: phase2…")
+                        _ = generate_pbn_overlay(
+                            input_png=src_path,
+                            output_png=out_png,
+                            metrics_json=m2_path,
+                            settings=settings,
+                            phase="phase2",
+                        )
+                        row.pbn_phase = "phase2"
+                        row.pbn_metrics_path = str(m2_path.relative_to(self.project_dir))
+                    else:
+                        row.pbn_phase = "phase1"
+                        row.pbn_metrics_path = str(m1_path.relative_to(self.project_dir))
+
+                    row.Nombre_fichero_pbn = str(out_png.relative_to(self.project_dir / "images"))
+                    row.pbn_status = "generated"
+                    processed += 1
+                    self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: done")
+
+                except Exception as e:
+                    row.pbn_status = "failed"
+                    failed += 1
+                    self.signals.progress.emit(int(i / total * 100), f"PBN {i}/{total}: failed ({e})")
+
+            self.signals.ok.emit({"processed": processed, "skipped": skipped, "failed": failed})
+
+        except Exception as e:
+            self.signals.err.emit(str(e))
 def _next_error_filename(base_dir: Path, image_id: str) -> Path:
     """
     Find next error file name:
@@ -1098,7 +1228,9 @@ class GenerateImageWorker(QRunnable):
                 project_id=self.project_id,
                 progress_cb=lambda p, m: self.signals.progress.emit(p, m),
             )
+            self.row.Nombre_fichero_descargado = out_path.name
             self.signals.ok.emit(str(out_path))
+            
 
         except Exception as e:
             self.signals.err.emit(str(e))
@@ -2603,7 +2735,37 @@ class MainWindow(QMainWindow):
         self.btn_action_generate_book.setEnabled(not self.editorial_frozen)
         self.btn_action_generate_images.setEnabled(not self.editorial_frozen)
         self._refresh_action_states()
+    def on_generate_pbn_for_approved(self):
+        if not self.project_dir or not self.images_dir or not self.rows:
+            QMessageBox.warning(self, "No project", "Open a project with images first.")
+            return
 
+        ensure_pbn_settings_file(self.project_dir / "pbn_settings.json")
+
+        self._lock_ui()
+        self.overlay.start("Generating PBN for approved images…")
+
+        worker = PBNGenerateWorker(self, project_dir=self.project_dir)
+        worker.signals.progress.connect(self.overlay.update)
+        worker.signals.ok.connect(self._on_pbn_done)
+        worker.signals.err.connect(self.on_worker_error)
+        self.pool.start(worker)
+
+    def _on_pbn_done(self, summary: Dict[str, Any]):
+        self.overlay.stop()
+        self._unlock_ui()
+
+        self.on_save_project(silent=True)
+
+        processed = int(summary.get("processed", 0))
+        skipped = int(summary.get("skipped", 0))
+        failed = int(summary.get("failed", 0))
+
+        QMessageBox.information(
+            self,
+            "PBN generation completed",
+            f"Processed: {processed}\nSkipped: {skipped}\nFailed: {failed}",
+        )
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Moxalia – Coloring Book Studio")
@@ -2686,6 +2848,11 @@ class MainWindow(QMainWindow):
             self.on_generate_pending_images
         )
         acciones_menu.addAction(self.action_generar_imagenes_pendientes)
+
+        self.action_generate_pbn_approved = QAction("Generate PBN for Approved Images", self)
+        self.action_generate_pbn_approved.setEnabled(False)
+        self.action_generate_pbn_approved.triggered.connect(self.on_generate_pbn_for_approved)
+        acciones_menu.addAction(self.action_generate_pbn_approved)
 
         self.action_close_book = QAction("Close book (editorial freeze)", self)
         self.action_close_book.setToolTip("Freeze the book: lock generation and allow read-only review. Export is enabled after freezing.")
@@ -2829,6 +2996,10 @@ class MainWindow(QMainWindow):
         self.cb_idioma.addItems(["es", "en", "it", "fr", "de"])
         self.cb_idioma.setCurrentText("es")
         # --- Pricing info (read-only) ---
+        self.cb_nucleo_tipo = QComboBox()
+        self.cb_nucleo_tipo.addItems(["grande", "pequeño"])
+        self.cb_nucleo_tipo.setCurrentText("grande")
+
         self.lbl_text_price = QLabel("-")
         self.lbl_image_price = QLabel("-")
 
@@ -2881,6 +3052,7 @@ class MainWindow(QMainWindow):
         form_right.addRow("Dificultad inicial", self.cb_dif_ini)
         form_right.addRow("Dificultad final", self.cb_dif_fin)
         form_right.addRow("Idioma texto", self.cb_idioma)
+        form_right.addRow("Tipo de núcleo", self.cb_nucleo_tipo)
         # --- Estimated cost recalculation ---
         self.sp_num.valueChanged.connect(self.update_estimated_book_cost)
         self.cb_text_model.currentTextChanged.connect(self.update_estimated_book_cost)
@@ -3039,6 +3211,9 @@ class MainWindow(QMainWindow):
         # Actions panel buttons
         self.btn_action_generate_book.setEnabled(has_project and not frozen)
         self.btn_action_generate_images.setEnabled(has_rows and has_project and not frozen)
+        has_approved = any(getattr(r, "approval_status", "pending") == "approved" for r in (self.rows or []))
+        if hasattr(self, "action_generate_pbn_approved"):
+            self.action_generate_pbn_approved.setEnabled(has_project and has_rows and has_approved)
 
     # ---- Menu action enablement helpers ----
     def validate_form(self):
@@ -3176,6 +3351,7 @@ class MainWindow(QMainWindow):
             self.cb_dif_ini.setCurrentText(spec.get("dificultad_inicial", "Bajo"))
             self.cb_dif_fin.setCurrentText(spec.get("dificultad_final", "Alto"))
             self.cb_idioma.setCurrentText(spec.get("idioma_texto", "es"))
+            self.cb_nucleo_tipo.setCurrentText(spec.get("nucleo_tipo", "grande"))
 
 
             # Text/image model
@@ -3256,7 +3432,8 @@ class MainWindow(QMainWindow):
         self.rows = []
         self.table.setRowCount(0)
         from pydantic import ValidationError
-        self.rows = []
+
+        # 1) Build rows first
         for row_data in rows_raw:
             try:
                 row = IllustrationRow(**row_data)
@@ -3264,7 +3441,6 @@ class MainWindow(QMainWindow):
                 # Backward compatibility for old projects
                 if not getattr(row, "approval_status", None):
                     row.approval_status = "pending"
-
                 if not hasattr(row, "rejection_reason"):
                     row.rejection_reason = ""
 
@@ -3278,12 +3454,23 @@ class MainWindow(QMainWindow):
                 )
                 return
 
+        # 2) Backfill ONCE (outside the loop)
+        changed = False
+        for r in self.rows:
+            if not getattr(r, "Nombre_fichero_descargado", ""):
+                candidate = self.images_dir / f"{r.ID}.png"
+                if candidate.exists():
+                    r.Nombre_fichero_descargado = candidate.name
+                    changed = True
 
+        if changed:
+            self.on_save_project(silent=True)
 
+        # 3) Now populate the table
+        for row in self.rows:
             row_idx = self.table.rowCount()
             self.table.insertRow(row_idx)
-            # Assuming columns match self.DISPLAY_COLS (first col is image status)
-            # Set icon for image
+
             image_id = row.ID
             img_path = self.images_dir / f"{image_id}.png"
             icon = self._icon_ok if img_path.exists() else self._icon_disabled
@@ -3292,12 +3479,12 @@ class MainWindow(QMainWindow):
             self.table.setItem(row_idx, 0, img_item)
             img_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
 
-            # Fill rest of columns from row dict
             for c_idx, (_, attr) in enumerate(self.TABLE_COLUMN_MAP, start=1):
                 value = getattr(row, attr, "")
                 item = QTableWidgetItem(str(value))
                 item.setFlags(item.flags() ^ Qt.ItemIsEditable)
                 self.table.setItem(row_idx, c_idx, item)
+
             self._apply_row_color(row_idx, row.approval_status)
 
 
@@ -3483,15 +3670,13 @@ class MainWindow(QMainWindow):
             self.cb_dif_ini,
             self.cb_dif_fin,
             self.cb_idioma,
+            self.cb_nucleo_tipo,
             self.cb_text_model,
             self.cb_image_resolution,
             self.cb_image_model,
         ]
         for w in widgets:
             w.setEnabled(enabled)
-
-
-
 
     def get_spec(self) -> BookSpec:
         return BookSpec(
@@ -3506,6 +3691,7 @@ class MainWindow(QMainWindow):
             dificultad_inicial=self.cb_dif_ini.currentText(),
             dificultad_final=self.cb_dif_fin.currentText(),
             idioma_texto=self.cb_idioma.currentText(),
+            nucleo_tipo=self.cb_nucleo_tipo.currentText(),
             image_quality=self.cb_image_quality.currentText(),
         )
 
@@ -3527,6 +3713,7 @@ class MainWindow(QMainWindow):
     def on_generate_book(self):
         try:
             spec = self.get_spec()
+            self.current_spec = spec
 
             # Advertir si ya existe contenido generado
             existing_n = len(self.rows) if self.rows else 0
